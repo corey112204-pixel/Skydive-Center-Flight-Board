@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   CalendarDays,
@@ -174,8 +174,10 @@ export function App() {
   const activeSquawks = (state.squawks || []).filter(
     (x) => x.status !== "Closed",
   ).length;
-  const refresh = (silent = false) =>
-    api
+  const stateRequests = useRef(0);
+  const refresh = (silent = false) => {
+    stateRequests.current += 1;
+    return api
       .state()
       .then((data) => {
         setState(data);
@@ -185,16 +187,24 @@ export function App() {
         if (!silent) setError(e.message);
         if (!localStorage.getItem("sdg_session")) setAuthenticated(false);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        stateRequests.current = Math.max(0, stateRequests.current - 1);
+        setLoading(false);
+      });
+  };
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
   useEffect(() => {
-    void refresh();
+    void refreshRef.current();
   }, []);
   useEffect(() => {
     if (!authenticated) return;
     const sync = () => {
-      if (document.visibilityState === "visible") void refresh(true);
+      if (document.visibilityState !== "visible") return;
+      if (stateRequests.current > 0) return;
+      void refreshRef.current(true);
     };
-    const timer = window.setInterval(sync, 3000);
+    const timer = window.setInterval(sync, 30_000);
     document.addEventListener("visibilitychange", sync);
     return () => {
       window.clearInterval(timer);
@@ -1504,6 +1514,103 @@ function Schedule({
     </>
   );
 }
+const storedImageCache = new Map<
+  string,
+  { refs: number; promise: Promise<string> }
+>();
+function useStoredImage(
+  resource: "aircraft" | "documents",
+  id: string,
+  version: number | string | undefined,
+  enabled: boolean,
+) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    if (!enabled || !id) return;
+    let active = true;
+    const key = `${resource}:${id}:${version ?? 0}`;
+    let entry = storedImageCache.get(key);
+    if (!entry) {
+      const promise = api
+        .image(resource, id)
+        .then((blob) => URL.createObjectURL(blob))
+        .catch((error) => {
+          storedImageCache.delete(key);
+          throw error;
+        });
+      entry = { refs: 0, promise };
+      storedImageCache.set(key, entry);
+    }
+    entry.refs += 1;
+    entry.promise
+      .then((url) => {
+        if (active) setSrc(url);
+      })
+      .catch(() => {
+        if (active) setSrc("");
+      });
+    return () => {
+      active = false;
+      const current = storedImageCache.get(key);
+      if (!current) return;
+      current.refs -= 1;
+      if (current.refs <= 0) {
+        storedImageCache.delete(key);
+        void current.promise
+          .then((url) => URL.revokeObjectURL(url))
+          .catch(() => {});
+      }
+    };
+  }, [resource, id, version, enabled]);
+  return src;
+}
+function StoredImage({
+  resource,
+  id,
+  version,
+  alt,
+  className,
+  eager = false,
+}: {
+  resource: "aircraft" | "documents";
+  id: string;
+  version?: number | string;
+  alt: string;
+  className?: string;
+  eager?: boolean;
+}) {
+  const boxRef = useRef<HTMLSpanElement>(null);
+  const [visible, setVisible] = useState(eager);
+  useEffect(() => {
+    if (eager || visible) return;
+    const node = boxRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) setVisible(true);
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [eager, visible]);
+  const src = useStoredImage(resource, id, version, visible);
+  return (
+    <span
+      ref={boxRef}
+      className={className ? `stored-image ${className}` : "stored-image"}
+    >
+      {src ? (
+        <img src={src} alt={alt} />
+      ) : (
+        <span className="image-pending" aria-hidden="true" />
+      )}
+    </span>
+  );
+}
 function Aircraft({
   items,
   open,
@@ -1546,8 +1653,13 @@ function Aircraft({
             aria-disabled={readOnly}
           >
             <div className="plane-art">
-              {a.image_data ? (
-                <img src={a.image_data} alt={a.tail} />
+              {a.has_image ? (
+                <StoredImage
+                  resource="aircraft"
+                  id={a.id}
+                  version={a.image_version}
+                  alt={a.tail}
+                />
               ) : (
                 <Plane />
               )}
@@ -1747,9 +1859,15 @@ function Maintenance({
         ← Back to aircraft
       </button>
       <div className="mx-head">
-        {ac.image_data && (
-          <img className="mx-photo" src={ac.image_data} alt={ac.tail} />
-        )}
+        {ac.has_image ? (
+          <StoredImage
+            className="mx-photo"
+            resource="aircraft"
+            id={ac.id}
+            version={ac.image_version}
+            alt={ac.tail}
+          />
+        ) : null}
         <div>
           <small>{ac.type.toUpperCase()}</small>
           <h1>{ac.tail}</h1>
@@ -1762,7 +1880,7 @@ function Maintenance({
         </Badge>
         <div className="mx-actions">
           <label className="photo-button">
-            <Camera /> {ac.image_data ? "Change photo" : "Add photo"}
+            <Camera /> {ac.has_image ? "Change photo" : "Add photo"}
             <input
               type="file"
               accept="image/jpeg,image/png,image/webp"
@@ -2424,7 +2542,16 @@ function Documents({ items, remove }: { items: any[]; remove: (id: string) => vo
                 setConfirmingDelete(false);
               }}
             >
-              <img src={doc.image_data} alt={doc.file_name} />
+              {doc.has_image ? (
+                <StoredImage
+                  resource="documents"
+                  id={doc.id}
+                  version={doc.image_version}
+                  alt={doc.file_name}
+                />
+              ) : (
+                <span className="image-pending" aria-hidden="true" />
+              )}
               <span>
                 <b>Week ending {doc.week_ending}</b>
                 <small>{doc.file_name}</small>
@@ -2447,7 +2574,15 @@ function Documents({ items, remove }: { items: any[]; remove: (id: string) => vo
           close={closeViewer}
         >
           <div className="document-viewer">
-            <img src={selectedDocument.image_data} alt={selectedDocument.file_name} />
+            {selectedDocument.has_image ? (
+              <StoredImage
+                eager
+                resource="documents"
+                id={selectedDocument.id}
+                version={selectedDocument.image_version}
+                alt={selectedDocument.file_name}
+              />
+            ) : null}
           </div>
           <div className="modal-actions">
             {confirmingDelete ? (
@@ -3480,7 +3615,7 @@ const loadSheetImageToData = (file: File) =>
       const image = new Image();
       image.onerror = () => reject(new Error("This image format could not be opened. Try a JPEG or PNG photo."));
       image.onload = () => {
-        const maxDimension = 2200,
+        const maxDimension = 1600,
           scale = Math.min(1, maxDimension / Math.max(image.width, image.height)),
           canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(image.width * scale));
@@ -3488,7 +3623,7 @@ const loadSheetImageToData = (file: File) =>
         const context = canvas.getContext("2d");
         if (!context) return reject(new Error("Could not prepare the load sheet image"));
         context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        const data = canvas.toDataURL("image/jpeg", 0.82);
+        const data = canvas.toDataURL("image/jpeg", 0.7);
         if (data.length > 6_500_000)
           return reject(new Error("The compressed load sheet is still too large. Retake the photo at a lower resolution."));
         resolve(data);
