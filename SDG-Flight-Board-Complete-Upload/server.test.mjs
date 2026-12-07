@@ -93,6 +93,7 @@ test("administrator creates accounts and disabled accounts cannot sign in", asyn
   });
   assert.equal(made.status, 201);
   assert.equal(made.data.password_hash, undefined);
+  assert.equal(made.data.must_change_password, 1);
   const disabled = await call(`/users/${made.data.id}`, "PUT", { active: 0 });
   assert.equal(disabled.status, 200);
   const login = await fetch(base + "/auth/login", {
@@ -101,6 +102,29 @@ test("administrator creates accounts and disabled accounts cannot sign in", asyn
     body: JSON.stringify({ email, password: "Temporary123!" }),
   });
   assert.equal(login.status, 401);
+});
+test("create account can turn off the first sign-in password change", async () => {
+  const email = `owner-checkbox-${Date.now()}@sdg.local`;
+  const checked = await call("/users", "POST", {
+    name: "Checked Owner",
+    email,
+    role: "owner",
+    password: "Temporary123!",
+    must_change_password: 1,
+  });
+  assert.equal(checked.status, 201);
+  assert.equal(checked.data.role, "owner");
+  assert.equal(checked.data.must_change_password, 1);
+  const unchecked = await call("/users", "POST", {
+    name: "Unchecked Owner",
+    email: `owner-open-${Date.now()}@sdg.local`,
+    role: "owner",
+    password: "Temporary123!",
+    must_change_password: 0,
+  });
+  assert.equal(unchecked.status, 201);
+  assert.equal(unchecked.data.role, "owner");
+  assert.equal(unchecked.data.must_change_password, 0);
 });
 test("authorization rejects pilot maintenance writes", async () => {
   const r = await call(

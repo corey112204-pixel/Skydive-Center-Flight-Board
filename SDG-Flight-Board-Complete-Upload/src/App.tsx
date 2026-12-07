@@ -3004,6 +3004,9 @@ function AccountModal({
             role,
             active: f.active ? 1 : 0,
             password: f.password || undefined,
+            ...(value
+              ? {}
+              : { must_change_password: f.must_change_password ? 1 : 0 }),
           });
         }}
       >
@@ -3066,6 +3069,19 @@ function AccountModal({
               }
             />
           </Field>
+          {!value && (
+            <label className="account-active wide">
+              <input
+                name="must_change_password"
+                type="checkbox"
+                defaultChecked
+              />
+              <span>
+                <b>Require password change at first sign-in</b>
+                <small>Leave this on for a temporary password.</small>
+              </span>
+            </label>
+          )}
           <label className="account-active wide">
             <input
               name="active"
