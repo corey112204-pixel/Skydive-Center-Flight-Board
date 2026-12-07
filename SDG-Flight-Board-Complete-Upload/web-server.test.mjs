@@ -53,6 +53,13 @@ test("production web server serves built site, API, and health check", async () 
   assert.equal(data.pilots.length, 1);
   assert.equal(data.schedules.length, 0);
   assert.equal(data.aircraft.length, 3);
+  assert.equal(
+    data.aircraft.every(
+      (item) => item.image_data === undefined && item.has_image === 0,
+    ),
+    true,
+  );
+  assert.equal(JSON.stringify(data).includes("image_data"), false);
 
   const manifest = await fetch(base + "/manifest.webmanifest");
   assert.equal(manifest.status, 200);

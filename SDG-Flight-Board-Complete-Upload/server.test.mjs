@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 const testDir = mkdtempSync(join(tmpdir(), "sdg-api-"));
 process.env.SDG_DB_PATH = join(testDir, "test.sqlite");
 const { handler, db, checkMaintenanceAlerts } = await import(
@@ -418,7 +419,12 @@ test("weekly load sheet images upload to Documents and can be removed", async ()
   assert.equal(uploaded.status, 201);
   assert.equal(uploaded.data.uploaded_by, "p1");
   let state = await call("/state", "GET", undefined, "maintenance");
-  assert(state.data.documents.some((document) => document.id === uploaded.data.id));
+  const document = state.data.documents.find((item) => item.id === uploaded.data.id);
+  assert(document);
+  assert.equal(document.image_data, undefined);
+  assert.equal(document.has_image, 1);
+  assert.equal(document.file_name, "week-ending-2030-04-07.jpg");
+  assert(!JSON.stringify(state.data).includes("/9j/4AAQ"));
   const removed = await call(`/documents/${uploaded.data.id}`, "DELETE", undefined, "maintenance");
   assert.equal(removed.status, 200);
   state = await call("/state", "GET", undefined, "maintenance");
@@ -871,4 +877,230 @@ test("PT6A component cycles follow configured factors and recalculate after corr
   assert(!state.data.engine_components.some((entry) => entry.id === component.data.id));
   assert(state.data.engine_component_history.some((entry) => entry.id === component.data.id));
   assert(state.data.engine_components.some((entry) => entry.id === replacement.data.id));
+});
+function rawGet(path, headers) {
+  const url = new URL(base + path);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+test("state omits image payloads, serves one image by role, and limits audit history", async () => {
+  const image = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2w==";
+  const created = await call("/aircraft", "POST", {
+    tail: `N${Date.now().toString().slice(-5)}`,
+    type: "PAC 750",
+    dz: "Georgia",
+    status: "Available",
+    image_data: image,
+  });
+  assert.equal(created.status, 201);
+  const uploaded = await call(
+    "/documents",
+    "POST",
+    {
+      folder: "Load Sheets",
+      file_name: "memory-check.jpg",
+      mime_type: "image/jpeg",
+      image_data: image,
+      week_ending: "2031-02-01",
+      uploaded_by: "client",
+      created_at: new Date().toISOString(),
+    },
+    "maintenance",
+  );
+  assert.equal(uploaded.status, 201);
+  const legacyId = `legacy-audit-${Date.now()}`;
+  const legacyImage = "B".repeat(12000);
+  const legacyPayload = JSON.stringify({
+    file_name: "legacy.jpg",
+    folder: "Load Sheets",
+    image_data: `data:image/jpeg;base64,${legacyImage}`,
+  });
+  const hugeId = `legacy-huge-${Date.now()}`;
+  const hugePayload = JSON.stringify({
+    file_name: "huge.jpg",
+    image_data: `data:image/jpeg;base64,${"C".repeat(40000)}`,
+  });
+  db.prepare("insert into audit_logs values(?,?,?,?,?,?,?,?)").run(
+    legacyId,
+    "create",
+    "documents",
+    "legacy-doc",
+    null,
+    legacyPayload,
+    "administrator",
+    new Date().toISOString(),
+  );
+  db.prepare("insert into audit_logs values(?,?,?,?,?,?,?,?)").run(
+    hugeId,
+    "update",
+    "documents",
+    "huge-doc",
+    hugePayload,
+    hugePayload,
+    "administrator",
+    new Date().toISOString(),
+  );
+  const redactedState = await call("/state");
+  const legacy = redactedState.data.audit_logs.find((entry) => entry.id === legacyId);
+  assert(legacy);
+  assert.equal(String(legacy.new_value).includes("legacy.jpg"), true);
+  assert.equal(String(legacy.new_value).includes("image_data"), false);
+  assert.equal(String(legacy.new_value).includes(legacyImage.slice(0, 40)), false);
+  const huge = redactedState.data.audit_logs.find((entry) => entry.id === hugeId);
+  assert(huge);
+  assert.equal(huge.old_value, null);
+  assert.equal(huge.new_value, null);
+  assert.match(
+    db.prepare("select new_value from audit_logs where id=?").get(hugeId).new_value,
+    /huge\.jpg/,
+  );
+  const limitIds = [];
+  try {
+    for (let i = 0; i < 205; i += 1) {
+      const id = `audit-limit-${legacyId}-${i}`;
+      limitIds.push(id);
+      db.prepare("insert into audit_logs values(?,?,?,?,?,?,?,?)").run(
+        id,
+        "create",
+        "pilots",
+        `limit-${i}`,
+        null,
+        JSON.stringify({ i }),
+        "administrator",
+        new Date(Date.UTC(2999, 0, 1, 0, 0, i)).toISOString(),
+      );
+    }
+    const state = await call("/state");
+    assert.equal(JSON.stringify(state.data).includes("image_data"), false);
+    assert.equal(JSON.stringify(state.data).includes(legacyImage), false);
+    assert.equal(JSON.stringify(state.data).includes("/9j/4AAQ"), false);
+    const aircraft = state.data.aircraft.find((item) => item.id === created.data.id);
+    assert.equal(aircraft.image_data, undefined);
+    assert.equal(aircraft.has_image, 1);
+    assert.match(String(aircraft.image_version), /^\d+:/);
+    const document = state.data.documents.find((item) => item.id === uploaded.data.id);
+    assert.equal(document.has_image, 1);
+    assert.equal(document.image_data, undefined);
+    assert.equal(state.data.audit_logs.length, 200);
+    assert(state.data.audit_logs.some((entry) => entry.entity_id === "limit-204"));
+    assert(!state.data.audit_logs.some((entry) => entry.entity_id === "limit-0"));
+    assert.equal(
+      state.data.audit_logs.some((entry) => entry.id === legacyId),
+      false,
+    );
+    const storedLegacy = db
+      .prepare("select new_value from audit_logs where id=?")
+      .get(legacyId).new_value;
+    assert.match(storedLegacy, /legacy\.jpg/);
+    assert.match(storedLegacy, new RegExp(legacyImage.slice(0, 40)));
+    const createAudit = db
+      .prepare(
+        "select new_value from audit_logs where entity='documents' and entity_id=? order by created_at desc limit 1",
+      )
+      .get(uploaded.data.id).new_value;
+    assert.match(createAudit, /memory-check\.jpg/);
+    assert.doesNotMatch(createAudit, /image_data|base64/);
+    const aircraftAudit = db
+      .prepare(
+        "select new_value from audit_logs where entity='aircraft' and entity_id=? order by created_at desc limit 1",
+      )
+      .get(created.data.id).new_value;
+    assert.doesNotMatch(aircraftAudit, /image_data|base64/);
+
+    const expected = Buffer.from(image.split(",")[1], "base64");
+    const pilotImage = await fetch(base + `/aircraft/${created.data.id}/image`, {
+      headers: { authorization: `Bearer ${tokens.pilot}` },
+    });
+    assert.equal(pilotImage.status, 200);
+    assert.equal(pilotImage.headers.get("content-type"), "image/jpeg");
+    assert.deepEqual(Buffer.from(await pilotImage.arrayBuffer()), expected);
+    const pilotDocument = await fetch(base + `/documents/${uploaded.data.id}/image`, {
+      headers: { authorization: `Bearer ${tokens.pilot}` },
+    });
+    assert.equal(pilotDocument.status, 403);
+    const anonymous = await fetch(base + `/aircraft/${created.data.id}/image`);
+    assert.equal(anonymous.status, 401);
+    const missing = await fetch(base + "/aircraft/missing-aircraft/image", {
+      headers: { authorization: `Bearer ${tokens.administrator}` },
+    });
+    assert.equal(missing.status, 404);
+    const empty = await fetch(base + "/aircraft/a1/image", {
+      headers: { authorization: `Bearer ${tokens.maintenance}` },
+    });
+    assert.equal(empty.status, 404);
+    for (const role of ["administrator", "maintenance"]) {
+      const allowed = await fetch(base + `/documents/${uploaded.data.id}/image`, {
+        headers: { authorization: `Bearer ${tokens[role]}` },
+      });
+      assert.equal(allowed.status, 200, role);
+      assert.deepEqual(Buffer.from(await allowed.arrayBuffer()), expected);
+    }
+    for (const [role, email] of [
+      ["chief_pilot", `chief-${Date.now()}@test.local`],
+      ["drop_zone_manager", `dz-${Date.now()}@test.local`],
+    ]) {
+      const made = await call("/users", "POST", {
+        name: role,
+        email,
+        role,
+        password: "Testing123!",
+      });
+      assert.equal(made.status, 201);
+      const login = await fetch(base + "/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password: "Testing123!" }),
+      });
+      const { token } = await login.json();
+      const allowed = await fetch(base + `/documents/${uploaded.data.id}/image`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert.equal(allowed.status, 200, role);
+      assert.deepEqual(Buffer.from(await allowed.arrayBuffer()), expected);
+    }
+    await call(`/documents/${uploaded.data.id}`, "DELETE", undefined, "maintenance");
+    const archived = await fetch(base + `/documents/${uploaded.data.id}/image`, {
+      headers: { authorization: `Bearer ${tokens.administrator}` },
+    });
+    assert.equal(archived.status, 404);
+
+    const compressed = await rawGet("/state", {
+      authorization: `Bearer ${tokens.administrator}`,
+      "accept-encoding": "gzip",
+    });
+    assert.equal(compressed.status, 200);
+    assert.equal(compressed.headers["content-encoding"], "gzip");
+    const parsed = JSON.parse(gunzipSync(compressed.body).toString());
+    assert.equal(JSON.stringify(parsed).includes("image_data"), false);
+    assert.equal(parsed.aircraft.some((item) => item.id === created.data.id), true);
+  } finally {
+    db.prepare("delete from audit_logs where id=?").run(legacyId);
+    db.prepare("delete from audit_logs where id=?").run(hugeId);
+    if (limitIds.length)
+      db.prepare(
+        `delete from audit_logs where id in (${limitIds.map(() => "?").join(",")})`,
+      ).run(...limitIds);
+    await call(`/aircraft/${created.data.id}`, "DELETE");
+  }
 });

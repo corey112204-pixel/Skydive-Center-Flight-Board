@@ -8,6 +8,7 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import webpush from "web-push";
 const databasePath = process.env.SDG_DB_PATH || "work/sdg-operations.sqlite";
 if (process.env.NODE_ENV === "production" && !process.env.SDG_DB_PATH)
@@ -369,6 +370,7 @@ const validRoles = new Set([
   "pilot",
 ]);
 const now = () => new Date().toISOString();
+const AUDIT_LIMIT = 200;
 const audit = (action, entity, id, oldV, newV, role) =>
   db
     .prepare("insert into audit_logs values(?,?,?,?,?,?,?,?)")
@@ -377,18 +379,154 @@ const audit = (action, entity, id, oldV, newV, role) =>
       action,
       entity,
       id,
-      oldV ? JSON.stringify(oldV) : null,
-      newV ? JSON.stringify(newV) : null,
+      oldV ? JSON.stringify(redactAuditValue(oldV)) : null,
+      newV ? JSON.stringify(redactAuditValue(newV)) : null,
       role,
       now(),
     );
+function redactAuditValue(value) {
+  if (Array.isArray(value)) return value.map((item) => redactAuditValue(item));
+  if (!value || typeof value !== "object") return value;
+  const copy = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (isOmittedAuditField(key, val)) continue;
+    copy[key] = val && typeof val === "object" ? redactAuditValue(val) : val;
+  }
+  return copy;
+}
+function isOmittedAuditField(key, val) {
+  if (key === "image_data") return true;
+  if (typeof val !== "string") return false;
+  if (val.includes(";base64,") && val.length > 128) return true;
+  return val.length > 8000 && /^[A-Za-z0-9+/=\s]+$/.test(val.slice(0, 160));
+}
+function shrinkAuditJson(raw) {
+  if (raw == null) return null;
+  const text = String(raw);
+  if (
+    text.length <= 4000 &&
+    !text.includes("image_data") &&
+    !text.includes(";base64,")
+  )
+    return text;
+  const compact = text
+    .replace(/"image_data"\s*:\s*"(?:\\.|[^"\\])*"/g, '"image_data":null')
+    .replace(
+      /"data:[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+;base64,(?:\\.|[^"\\])*"/g,
+      '"[omitted]"',
+    );
+  if (compact.length > 48000) return null;
+  try {
+    return JSON.stringify(redactAuditValue(JSON.parse(compact)));
+  } catch {
+    return compact.includes("image_data") || compact.includes(";base64,")
+      ? null
+      : compact;
+  }
+}
+function recentAuditLogs() {
+  return db
+    .prepare(
+      `select id, action, entity, entity_id, actor_role, created_at,
+        case when coalesce(length(old_value), 0) > 32000 then null else old_value end as old_value,
+        case when coalesce(length(new_value), 0) > 32000 then null else new_value end as new_value
+       from audit_logs order by created_at desc limit ${AUDIT_LIMIT}`,
+    )
+    .all()
+    .map((row) => ({
+      ...row,
+      old_value: shrinkAuditJson(row.old_value),
+      new_value: shrinkAuditJson(row.new_value),
+    }));
+}
+function rowsWithoutImage(table) {
+  const columns = db
+    .prepare(`pragma table_info(${table})`)
+    .all()
+    .map((column) => column.name)
+    .filter((name) => name !== "image_data")
+    .map((name) => `"${name}"`)
+    .join(",");
+  return db
+    .prepare(
+      `select ${columns},
+        case when coalesce(length(image_data), 0) > 0 then 1 else 0 end as has_image,
+        coalesce(length(image_data), 0) || ':' ||
+          coalesce(unicode(substr(image_data, -1, 1)), 0) || ':' ||
+          coalesce(unicode(substr(image_data, -12, 1)), 0) as image_version
+       from ${table} where archived_at is null`,
+    )
+    .all();
+}
+function canReadStoredImage(resource, role) {
+  if (resource === "aircraft") return true;
+  if (resource === "documents") return role !== "pilot";
+  return false;
+}
+function decodeStoredImage(value) {
+  const match = /^data:[^;,]*;base64,([\s\S]+)$/.exec(String(value || ""));
+  if (!match) return null;
+  const bytes = Buffer.from(match[1], "base64");
+  return bytes.length ? bytes : null;
+}
+function storedImageType(value, fallback) {
+  const match = /^data:([^;,]+);base64,/i.exec(String(value || ""));
+  const type = String(match?.[1] || fallback || "").toLowerCase();
+  if (/^image\/[a-z0-9.+-]+$/.test(type) && type !== "image/svg+xml")
+    return type;
+  return "application/octet-stream";
+}
+function sendStoredImage(res, resource, id, role) {
+  if (!canReadStoredImage(resource, role))
+    return json(res, 403, {
+      error: `${role} is not authorized for this action`,
+    });
+  const row =
+    resource === "documents"
+      ? db
+          .prepare(
+            "select image_data, mime_type from documents where id=? and archived_at is null",
+          )
+          .get(id)
+      : db
+          .prepare(
+            "select image_data from aircraft where id=? and archived_at is null",
+          )
+          .get(id);
+  if (!row?.image_data) return json(res, 404, { error: "Image not found" });
+  const bytes = decodeStoredImage(row.image_data);
+  if (!bytes) return json(res, 404, { error: "Image not found" });
+  res.writeHead(200, {
+    "content-type": storedImageType(row.image_data, row.mime_type),
+    "cache-control": "private, no-store",
+    vary: "authorization",
+    "x-content-type-options": "nosniff",
+    "content-length": bytes.length,
+  });
+  res.end(bytes);
+}
 function json(res, status, data) {
-  res.writeHead(status, {
+  const encoded = JSON.stringify(data);
+  const body = Buffer.from(encoded ?? "");
+  const headers = {
     "content-type": "application/json",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
-  });
-  res.end(JSON.stringify(data));
+  };
+  const accept = String(res.req?.headers?.["accept-encoding"] || "");
+  if (body.length >= 1024 && /\bgzip\b/i.test(accept)) {
+    const compressed = gzipSync(body);
+    res.writeHead(status, {
+      ...headers,
+      "content-encoding": "gzip",
+      vary: "accept-encoding",
+      "content-length": compressed.length,
+    });
+    res.end(compressed);
+    return;
+  }
+  res.writeHead(status, headers);
+  res.end(body);
 }
 async function body(req) {
   if (req.parsedBody) return req.parsedBody;
@@ -604,12 +742,19 @@ export function handler(req, res) {
     }
     if (u.pathname === "/api/state" && req.method === "GET") {
       const state = {};
-      for (const t of tables)
-        state[t] = db
-          .prepare(
-            `select * from ${t} where ${["notifications", "audit_logs"].includes(t) ? "1=1" : "archived_at is null"}`,
-          )
-          .all();
+      for (const t of tables) {
+        if (role === "pilot" && (t === "documents" || t === "audit_logs"))
+          continue;
+        if (t === "audit_logs") state[t] = recentAuditLogs();
+        else if (t === "documents" || t === "aircraft")
+          state[t] = rowsWithoutImage(t);
+        else
+          state[t] = db
+            .prepare(
+              `select * from ${t} where ${t === "notifications" ? "1=1" : "archived_at is null"}`,
+            )
+            .all();
+      }
       state.pilots = state.pilots.map((p) => ({
         ...p,
         flight_stats: db
@@ -876,6 +1021,13 @@ export function handler(req, res) {
           .map(publicUser);
       return json(res, 200, state);
     }
+    if (
+      req.method === "GET" &&
+      parts[3] === "image" &&
+      !parts[4] &&
+      (parts[1] === "documents" || parts[1] === "aircraft")
+    )
+      return sendStoredImage(res, parts[1], parts[2], role);
     const resource = parts[1];
     if (!tables.has(resource))
       return json(res, 404, { error: "Unknown resource" });

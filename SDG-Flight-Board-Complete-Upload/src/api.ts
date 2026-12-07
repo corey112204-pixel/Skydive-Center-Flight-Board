@@ -32,6 +32,26 @@ export const api = {
     }
   },
   state: () => request("/state"),
+  image: async (resource: "aircraft" | "documents", id: string) => {
+    const token = localStorage.getItem("sdg_session");
+    const res = await fetch(
+      `/api/${resource}/${encodeURIComponent(id)}/image`,
+      { headers: token ? { authorization: `Bearer ${token}` } : {} },
+    );
+    if (res.status === 401 && typeof localStorage !== "undefined")
+      localStorage.removeItem("sdg_session");
+    if (!res.ok) {
+      let message = "Image could not be loaded";
+      try {
+        const data = await res.json();
+        if (data.error) message = data.error;
+      } catch {
+        /* non-JSON error body */
+      }
+      throw new Error(message);
+    }
+    return res.blob();
+  },
   create: (r: string, d: any) =>
     request("/" + r, { method: "POST", body: JSON.stringify(d) }),
   update: (r: string, id: string, d: any) =>
