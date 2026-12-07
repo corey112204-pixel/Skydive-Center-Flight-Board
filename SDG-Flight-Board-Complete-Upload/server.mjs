@@ -10,6 +10,11 @@ import {
 } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import webpush from "web-push";
+import {
+  REPORT_TIME_ZONE,
+  mostRecentCompleteWeek,
+  weekContaining,
+} from "./week.mjs";
 const databasePath = process.env.SDG_DB_PATH || "work/sdg-operations.sqlite";
 if (process.env.NODE_ENV === "production" && !process.env.SDG_DB_PATH)
   throw Error("SDG_DB_PATH must point to persistent storage in production");
@@ -364,11 +369,13 @@ const permissions = {
 };
 const validRoles = new Set([
   "administrator",
+  "owner",
   "chief_pilot",
   "maintenance",
   "drop_zone_manager",
   "pilot",
 ]);
+const reportRoles = new Set(["owner", "administrator", "chief_pilot"]);
 const now = () => new Date().toISOString();
 const AUDIT_LIMIT = 200;
 const audit = (action, entity, id, oldV, newV, role) =>
@@ -540,6 +547,93 @@ function publicUser(user) {
   const { password_hash, ...safe } = user;
   return safe;
 }
+export function createAccount({
+  name,
+  email,
+  role,
+  password,
+  pilotId = null,
+  mustChangePassword = true,
+}) {
+  if (!name || !String(name).trim()) throw Error("name is required");
+  if (!email || !String(email).trim()) throw Error("email is required");
+  if (!validRoles.has(role)) throw Error("Invalid role");
+  if (String(password || "").length < 10)
+    throw Error("Temporary password must be at least 10 characters");
+  const normalized = String(email).trim().toLowerCase();
+  if (db.prepare("select id from users where lower(email)=lower(?)").get(normalized))
+    throw Error("An account with this email already exists");
+  const id = randomUUID(),
+    timestamp = now();
+  db.prepare("insert into users values(?,?,?,?,?,?,?,?,?,?)").run(
+    id,
+    normalized,
+    String(name).trim(),
+    role,
+    pilotId || null,
+    1,
+    hashPassword(password),
+    mustChangePassword ? 1 : 0,
+    timestamp,
+    timestamp,
+  );
+  return publicUser(db.prepare("select * from users where id=?").get(id));
+}
+export function weeklyPilotReport(start, end) {
+  const rows = db
+    .prepare(
+      `select p.id as pilot_id, p.name as name, f.flight_date as flight_date,
+              coalesce(sum(f.loads), 0) as loads
+       from pilots p
+       left join flight_records f
+         on f.pilot_id = p.id
+        and f.archived_at is null
+        and f.loads > 0
+        and f.flight_date >= ?
+        and f.flight_date <= ?
+       where p.archived_at is null
+          or p.id in (
+            select pilot_id from flight_records
+            where archived_at is null and loads > 0
+              and flight_date >= ? and flight_date <= ?
+          )
+       group by p.id, p.name, f.flight_date
+       order by p.name, f.flight_date`,
+    )
+    .all(start, end, start, end);
+  const byPilot = new Map();
+  for (const row of rows) {
+    let pilot = byPilot.get(row.pilot_id);
+    if (!pilot) {
+      pilot = {
+        pilot_id: row.pilot_id,
+        name: row.name,
+        days_flown: 0,
+        total_loads: 0,
+        days: [],
+      };
+      byPilot.set(row.pilot_id, pilot);
+    }
+    if (!row.flight_date) continue;
+    const loads = Number(row.loads);
+    pilot.days.push({ date: row.flight_date, loads });
+    pilot.days_flown += 1;
+    pilot.total_loads += loads;
+  }
+  const pilots = [...byPilot.values()].sort(
+    (a, b) => b.total_loads - a.total_loads || a.name.localeCompare(b.name),
+  );
+  return {
+    start,
+    end,
+    time_zone: REPORT_TIME_ZONE,
+    pilots,
+    totals: {
+      days_flown: pilots.reduce((sum, pilot) => sum + pilot.days_flown, 0),
+      total_loads: pilots.reduce((sum, pilot) => sum + pilot.total_loads, 0),
+    },
+  };
+}
 function authenticatedUser(req) {
   const token = String(req.headers.authorization || "").replace(/^Bearer /, "");
   if (!token) return null;
@@ -584,6 +678,19 @@ export function handler(req, res) {
       const token = String(req.headers.authorization).replace(/^Bearer /, "");
       db.prepare("delete from sessions where token=?").run(token);
       return json(res, 200, { ok: true });
+    }
+    if (u.pathname === "/api/auth/password" && req.method === "POST") {
+      const d = await body(req);
+      if (String(d.password || "").length < 10)
+        throw Error("Password must be at least 10 characters");
+      db.prepare(
+        "update users set password_hash=?, must_change_password=0, updated_at=? where id=?",
+      ).run(hashPassword(d.password), now(), currentUser.id);
+      return json(
+        res,
+        200,
+        publicUser(db.prepare("select * from users where id=?").get(currentUser.id)),
+      );
     }
     if (u.pathname === "/api/push/public-key" && req.method === "GET")
       return json(res, 200, { public_key: vapidPublicKey });
@@ -664,35 +771,25 @@ export function handler(req, res) {
         const d = await body(req);
         required(d, ["name", "email", "role", "password"]);
         if (!validRoles.has(d.role)) throw Error("Invalid role");
-        if (String(d.password).length < 10)
-          throw Error("Temporary password must be at least 10 characters");
-        const id = randomUUID(),
-          timestamp = now();
-        db.prepare("insert into users values(?,?,?,?,?,?,?,?,?,?)").run(
-          id,
-          String(d.email).trim().toLowerCase(),
-          d.name,
-          d.role,
-          d.pilot_id || null,
-          1,
-          hashPassword(d.password),
-          1,
-          timestamp,
-          timestamp,
-        );
+        const created = createAccount({
+          name: d.name,
+          email: d.email,
+          role: d.role,
+          password: d.password,
+          pilotId: d.pilot_id || null,
+          mustChangePassword: !(
+            d.must_change_password === 0 || d.must_change_password === false
+          ),
+        });
         audit(
           "create",
           "user",
-          id,
+          created.id,
           null,
           { name: d.name, email: d.email, role: d.role },
           role,
         );
-        return json(
-          res,
-          201,
-          publicUser(db.prepare("select * from users where id=?").get(id)),
-        );
+        return json(res, 201, created);
       }
       if ((req.method === "PUT" || req.method === "PATCH") && parts[2]) {
         const old = db.prepare("select * from users where id=?").get(parts[2]);
@@ -1020,6 +1117,17 @@ export function handler(req, res) {
           .all()
           .map(publicUser);
       return json(res, 200, state);
+    }
+    if (u.pathname === "/api/reports/weekly" && req.method === "GET") {
+      if (!reportRoles.has(role))
+        return json(res, 403, {
+          error: `${role} is not authorized for this action`,
+        });
+      const requested = u.searchParams.get("start");
+      const range = requested
+        ? weekContaining(requested)
+        : mostRecentCompleteWeek();
+      return json(res, 200, weeklyPilotReport(range.start, range.end));
     }
     if (
       req.method === "GET" &&

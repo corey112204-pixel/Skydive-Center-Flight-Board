@@ -32,6 +32,13 @@ export const api = {
     }
   },
   state: () => request("/state"),
+  weeklyReport: (start?: string) =>
+    request("/reports/weekly" + (start ? `?start=${encodeURIComponent(start)}` : "")),
+  changePassword: (password: string) =>
+    request("/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
   image: async (resource: "aircraft" | "documents", id: string) => {
     const token = localStorage.getItem("sdg_session");
     const res = await fetch(
