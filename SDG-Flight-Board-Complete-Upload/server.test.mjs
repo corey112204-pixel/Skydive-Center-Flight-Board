@@ -5,6 +5,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
+import {
+  mostRecentCompleteWeek,
+  weekContaining,
+} from "./week.mjs";
 const testDir = mkdtempSync(join(tmpdir(), "sdg-api-"));
 process.env.SDG_DB_PATH = join(testDir, "test.sqlite");
 const { handler, db, checkMaintenanceAlerts } = await import(
@@ -1104,3 +1108,180 @@ test("state omits image payloads, serves one image by role, and limits audit his
     await call(`/aircraft/${created.data.id}`, "DELETE");
   }
 });
+test("week boundaries follow America/New_York and stop at the last complete Sunday", () => {
+  assert.deepEqual(weekContaining("2026-12-07"), {
+    start: "2026-12-07",
+    end: "2026-12-13",
+  });
+  assert.deepEqual(weekContaining("2026-12-06"), {
+    start: "2026-11-30",
+    end: "2026-12-06",
+  });
+  assert.deepEqual(weekContaining("2026-12-13"), {
+    start: "2026-12-07",
+    end: "2026-12-13",
+  });
+  assert.deepEqual(
+    mostRecentCompleteWeek(new Date("2026-12-07T04:30:00Z")),
+    { start: "2026-11-23", end: "2026-11-29", time_zone: "America/New_York" },
+  );
+  assert.deepEqual(
+    mostRecentCompleteWeek(new Date("2026-12-07T05:00:00Z")),
+    { start: "2026-11-30", end: "2026-12-06", time_zone: "America/New_York" },
+  );
+  assert.deepEqual(
+    mostRecentCompleteWeek(new Date("2026-07-06T03:30:00Z")),
+    { start: "2026-06-22", end: "2026-06-28", time_zone: "America/New_York" },
+  );
+  assert.deepEqual(
+    mostRecentCompleteWeek(new Date("2026-07-06T04:00:00Z")),
+    { start: "2026-06-29", end: "2026-07-05", time_zone: "America/New_York" },
+  );
+});
+test("weekly pilot report aggregates loads, days, and roles", async () => {
+  const week = weekContaining("2041-03-12");
+  const highId = `week-high-${Date.now()}`;
+  const lowId = `week-low-${Date.now()}`;
+  const recordIds = [];
+  const insertPilot = db.prepare(
+    "insert into pilots(id,name,email,phone,home,status,qual,until_text,active,archived_at) values(?,?,?,?,?,?,?,?,?,null)",
+  );
+  insertPilot.run(highId, "High Week Pilot", `${highId}@test.local`, "555", "Georgia", "Available", "Current", "", 1);
+  insertPilot.run(lowId, "Low Week Pilot", `${lowId}@test.local`, "555", "Georgia", "Available", "Current", "", 1);
+  const insertRecord = db.prepare(
+    `insert into flight_records(id,aircraft_id,pilot_id,dz,flight_date,start_time,end_time,total_time,loads,created_at,archived_at)
+     values(?,?,?,?,?,?,?,?,?,?,?)`,
+  );
+  const add = (pilotId, date, loads, archived = null) => {
+    const id = `fr-${pilotId}-${date}-${loads}-${archived ? "x" : "a"}-${recordIds.length}`;
+    recordIds.push(id);
+    insertRecord.run(id, "a1", pilotId, "Georgia", date, 1, 2, 1, loads, new Date().toISOString(), archived);
+  };
+  add(highId, week.start, 5);
+  add(highId, shiftDate(week.start, 1), 3);
+  add(highId, shiftDate(week.start, 1), 2);
+  add(highId, week.end, 1);
+  add(highId, shiftDate(week.start, -1), 9);
+  add(highId, shiftDate(week.end, 1), 8);
+  add(highId, shiftDate(week.start, 2), 7, new Date().toISOString());
+  add(highId, shiftDate(week.start, 3), 0);
+  add(lowId, shiftDate(week.start, 4), 4);
+  try {
+    const owner = await call("/users", "POST", {
+      name: "Report Owner",
+      email: `owner-${Date.now()}@test.local`,
+      role: "owner",
+      password: "Testing123!",
+      must_change_password: 0,
+    });
+    assert.equal(owner.status, 201);
+    assert.equal(owner.data.role, "owner");
+    assert.equal(owner.data.must_change_password, 0);
+    const forced = await call("/users", "POST", {
+      name: "Temporary Owner",
+      email: `temp-owner-${Date.now()}@test.local`,
+      role: "owner",
+      password: "Testing123!",
+    });
+    assert.equal(forced.status, 201);
+    assert.equal(forced.data.must_change_password, 1);
+    const login = async (email) => {
+      const response = await fetch(base + "/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email, password: "Testing123!" }),
+      });
+      return response.json();
+    };
+    tokens.owner = (await login(owner.data.email)).token;
+    tokens.tempOwner = (await login(forced.data.email)).token;
+    const chiefEmail = `chief-report-${Date.now()}@test.local`;
+    await call("/users", "POST", {
+      name: "Report Chief",
+      email: chiefEmail,
+      role: "chief_pilot",
+      password: "Testing123!",
+      must_change_password: 0,
+    });
+    tokens.chief_pilot = (await login(chiefEmail)).token;
+    const zoneEmail = `dz-report-${Date.now()}@test.local`;
+    await call("/users", "POST", {
+      name: "Report Zone",
+      email: zoneEmail,
+      role: "drop_zone_manager",
+      password: "Testing123!",
+      must_change_password: 0,
+    });
+    tokens.zone = (await login(zoneEmail)).token;
+
+    const report = await call(`/reports/weekly?start=${week.start}`, "GET", undefined, "owner");
+    assert.equal(report.status, 200);
+    assert.equal(report.data.start, week.start);
+    assert.equal(report.data.end, week.end);
+    assert.equal(report.data.time_zone, "America/New_York");
+    assert.equal(JSON.stringify(report.data).includes("image_data"), false);
+    const high = report.data.pilots.find((pilot) => pilot.pilot_id === highId);
+    const low = report.data.pilots.find((pilot) => pilot.pilot_id === lowId);
+    const quiet = report.data.pilots.find((pilot) => pilot.pilot_id === "p4");
+    assert.equal(high.days_flown, 3);
+    assert.equal(high.total_loads, 11);
+    assert.deepEqual(
+      high.days.map((day) => day.loads),
+      [5, 5, 1],
+    );
+    assert.equal(low.days_flown, 1);
+    assert.equal(low.total_loads, 4);
+    assert.equal(quiet.total_loads, 0);
+    assert.equal(quiet.days_flown, 0);
+    const highIndex = report.data.pilots.findIndex((pilot) => pilot.pilot_id === highId);
+    const lowIndex = report.data.pilots.findIndex((pilot) => pilot.pilot_id === lowId);
+    assert.equal(highIndex < lowIndex, true);
+    assert.equal(
+      report.data.totals.total_loads,
+      report.data.pilots.reduce((sum, pilot) => sum + pilot.total_loads, 0),
+    );
+
+    assert.equal((await call("/reports/weekly", "GET", undefined, "administrator")).status, 200);
+    assert.equal((await call(`/reports/weekly?start=${week.start}`, "GET", undefined, "chief_pilot")).status, 200);
+    for (const role of ["pilot", "maintenance", "zone"])
+      assert.equal((await call(`/reports/weekly?start=${week.start}`, "GET", undefined, role)).status, 403);
+    const anonymous = await fetch(base + "/reports/weekly");
+    assert.equal(anonymous.status, 401);
+    assert.equal((await call("/flight_records", "POST", {
+      aircraft_id: "a1",
+      pilot_id: "p1",
+      dz: "Georgia",
+      flight_date: week.start,
+      start_time: 1,
+      end_time: 2,
+      loads: 1,
+    }, "owner")).status, 403);
+    assert.equal((await call("/documents", "POST", {
+      folder: "Load Sheets",
+      file_name: "owner.jpg",
+      mime_type: "image/jpeg",
+      image_data: "data:image/jpeg;base64,AA==",
+      uploaded_by: "owner",
+      created_at: new Date().toISOString(),
+    }, "owner")).status, 403);
+    assert.equal((await call("/users", "POST", {
+      name: "Nope",
+      email: `nope-${Date.now()}@test.local`,
+      role: "pilot",
+      password: "Testing123!",
+    }, "owner")).status, 403);
+
+    const changed = await call("/auth/password", "POST", { password: "Changed12345" }, "tempOwner");
+    assert.equal(changed.status, 200);
+    assert.equal(changed.data.must_change_password, 0);
+  } finally {
+    if (recordIds.length)
+      db.prepare(`delete from flight_records where id in (${recordIds.map(() => "?").join(",")})`).run(...recordIds);
+    db.prepare("delete from pilots where id in (?,?)").run(highId, lowId);
+  }
+});
+function shiftDate(iso, days) {
+  const date = new Date(`${iso}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}

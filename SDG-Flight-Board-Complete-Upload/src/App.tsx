@@ -41,9 +41,11 @@ const nav = [
   ["daily", "Daily operations", ClipboardCheck],
   ["timeoff", "Time off", Palmtree],
   ["reports", "Reports", ChartNoAxesCombined],
+  ["weekly", "Weekly report", FileText],
   ["documents", "Documents", FolderOpen],
   ["admin", "Admin", Settings],
 ] as const;
+const reportRoles = ["owner", "administrator", "chief_pilot"];
 const colors: Record<Tone, string> = {
   green: "success",
   amber: "warning",
@@ -244,6 +246,13 @@ export function App() {
       !["schedule", "aircraft", "daily", "timeoff"].includes(page)
     )
       setPage("schedule");
+    if (currentUser.role === "owner" && page === "admin") setPage("weekly");
+    if (
+      currentUser.role &&
+      page === "weekly" &&
+      !reportRoles.includes(currentUser.role)
+    )
+      setPage("dashboard");
   }, [currentUser.role, page]);
   const go = (p: Page) => {
     setPage(p);
@@ -297,6 +306,7 @@ export function App() {
   };
   if (loading)
     return <div className="app-loading">Loading SDG Operations…</div>;
+  const readOnly = currentUser.role === "owner";
   if (!authenticated)
     return (
       <Login
@@ -305,6 +315,22 @@ export function App() {
           setError("");
           try {
             await api.login(email, password);
+            setLoading(true);
+            await refresh();
+          } catch (e: any) {
+            setError(e.message);
+          }
+        }}
+      />
+    );
+  if (Number(currentUser.must_change_password) === 1)
+    return (
+      <ChangePassword
+        error={error}
+        submit={async (password) => {
+          setError("");
+          try {
+            await api.changePassword(password);
             setLoading(true);
             await refresh();
           } catch (e: any) {
@@ -331,10 +357,12 @@ export function App() {
         <nav>
           {nav
             .filter(([id]) => {
+              if (id === "weekly") return reportRoles.includes(currentUser.role);
               if (currentUser.role === "pilot")
                 return ["schedule", "aircraft", "daily", "timeoff"].includes(
                   id,
                 );
+              if (currentUser.role === "owner") return id !== "admin";
               if (id === "admin") return currentUser.role === "administrator";
               if (id === "squawks") return currentUser.role !== "pilot";
               return true;
@@ -496,24 +524,28 @@ export function App() {
             <Aircraft
               items={state.aircraft || []}
               open={
-                currentUser.role === "pilot"
+                currentUser.role === "pilot" || readOnly
                   ? undefined
                   : () => setModal("aircraft")
               }
               inspect={(a) => {
-                if (currentUser.role === "pilot") return;
+                if (currentUser.role === "pilot" || readOnly) return;
                 setSelectedAircraft(a);
                 setPage("maintenance");
               }}
-              readOnly={currentUser.role === "pilot"}
+              readOnly={currentUser.role === "pilot" || readOnly}
             />
           ) : page === "pilots" ? (
             <Pilots
               items={state.pilots || []}
-              open={(p) => {
-                setEditing(p || null);
-                setModal("pilot");
-              }}
+              open={
+                readOnly
+                  ? undefined
+                  : (p) => {
+                      setEditing(p || null);
+                      setModal("pilot");
+                    }
+              }
             />
           ) : page === "maintenance" ? (
             <Maintenance
@@ -560,28 +592,36 @@ export function App() {
             <Squawks
               items={state.squawks || []}
               aircraft={state.aircraft || []}
-              open={(x) => {
-                setEditing(x || null);
-                setModal("squawk");
-              }}
+              open={
+                readOnly
+                  ? undefined
+                  : (x) => {
+                      setEditing(x || null);
+                      setModal("squawk");
+                    }
+              }
             />
           ) : page === "daily" ? (
             <Daily
-              open={async (record) => {
-                try {
-                  const latest = await api.state();
-                  setState(latest);
-                  setEditing(
-                    record?.id
-                      ? (latest.flight_records || []).find((item: any) => item.id === record.id) || record
-                      : null,
-                  );
-                  setModal("day");
-                } catch (e: any) {
-                  setError(e.message);
-                }
-              }}
-              upload={() => setModal("loadsheet")}
+              open={
+                readOnly
+                  ? undefined
+                  : async (record) => {
+                      try {
+                        const latest = await api.state();
+                        setState(latest);
+                        setEditing(
+                          record?.id
+                            ? (latest.flight_records || []).find((item: any) => item.id === record.id) || record
+                            : null,
+                        );
+                        setModal("day");
+                      } catch (e: any) {
+                        setError(e.message);
+                      }
+                    }
+              }
+              upload={readOnly ? undefined : () => setModal("loadsheet")}
               records={state.flight_records || []}
               aircraft={state.aircraft || []}
               pilots={state.pilots || []}
@@ -591,18 +631,23 @@ export function App() {
               items={(state.timeoff || []).filter(
                 (x) => x.pilot_id === currentUser.pilot_id,
               )}
-              open={() => setModal("timeoff")}
+              open={readOnly ? undefined : () => setModal("timeoff")}
             />
           ) : page === "reports" ? (
             <Reports state={state} />
+          ) : page === "weekly" ? (
+            <WeeklyReport />
           ) : page === "documents" ? (
             <Documents
               items={state.documents || []}
-              remove={(id) =>
-                submit(
-                  () => api.archive("documents", id),
-                  "Document deleted",
-                )
+              remove={
+                readOnly
+                  ? undefined
+                  : (id) =>
+                      submit(
+                        () => api.archive("documents", id),
+                        "Document deleted",
+                      )
               }
             />
           ) : page === "admin" ? (
@@ -636,10 +681,12 @@ export function App() {
           <CalendarDays />
           <span>Schedule</span>
         </button>
-        <button className="enter" onClick={() => setModal("day")}>
-          <Plus />
-          <span>Enter day</span>
-        </button>
+        {currentUser.role !== "owner" && (
+          <button className="enter" onClick={() => setModal("day")}>
+            <Plus />
+            <span>Enter day</span>
+          </button>
+        )}
         {currentUser.role === "pilot" && (
           <button
             className={page === "aircraft" ? "active" : ""}
@@ -1699,7 +1746,7 @@ function Aircraft({
     </>
   );
 }
-function Pilots({ items, open }: { items: any[]; open: (p?: any) => void }) {
+function Pilots({ items, open }: { items: any[]; open?: (p?: any) => void }) {
   const list = (items.length ? items : pilots).map((p: any) => ({
     ...p,
     initials:
@@ -1722,8 +1769,8 @@ function Pilots({ items, open }: { items: any[]; open: (p?: any) => void }) {
       <PageHead
         title="Pilots"
         desc="Crew availability, qualifications, and records"
-        button="Add pilot"
-        onAction={() => open()}
+        button={open ? "Add pilot" : undefined}
+        onAction={open ? () => open() : undefined}
       />
       <div className="list-panel">
         <div className="list-tools">
@@ -1739,7 +1786,8 @@ function Pilots({ items, open }: { items: any[]; open: (p?: any) => void }) {
           <button
             className="pilot-row pilot-button"
             key={p.id || p.name}
-            onClick={() => open(p)}
+            onClick={() => open?.(p)}
+            disabled={!open}
           >
             <div className="big-avatar">{p.initials}</div>
             <div className="grow">
@@ -2150,7 +2198,7 @@ function Squawks({
 }: {
   items: any[];
   aircraft: any[];
-  open: (x?: any) => void;
+  open?: (x?: any) => void;
 }) {
   const groups = ["Open", "In Progress", "Deferred", "Closed"],
     tail = (id: string) =>
@@ -2177,7 +2225,8 @@ function Squawks({
                 <button
                   className="squawk-card"
                   key={x.id}
-                  onClick={() => open(x)}
+                  onClick={() => open?.(x)}
+                  disabled={!open}
                 >
                   <div>
                     <Badge
@@ -2217,8 +2266,8 @@ function Daily({
   aircraft,
   pilots,
 }: {
-  open: (record?: any) => void;
-  upload: () => void;
+  open?: (record?: any) => void;
+  upload?: () => void;
   records: any[];
   aircraft: any[];
   pilots: any[];
@@ -2260,10 +2309,10 @@ function Daily({
       <PageHead
         title="Daily operations"
         desc="Flight and load records across all drop zones"
-        button="Enter today’s flight record"
+        button={open ? "Enter today’s flight record" : undefined}
         onAction={open}
       />
-      <div className="weekly-upload">
+      {upload && <div className="weekly-upload">
         <div>
           <Camera />
           <span>
@@ -2276,7 +2325,7 @@ function Daily({
         <button className="ghost" onClick={upload}>
           Upload load sheet
         </button>
-      </div>
+      </div>}
       <div className="daily-date-picker">
         <label>
           <span>OPERATING DATE</span>
@@ -2331,8 +2380,9 @@ function Daily({
               type="button"
               className="record-row"
               key={record.id}
-              onClick={() => open(record)}
-              aria-label={`Edit flight record for ${tail(record.aircraft_id)}`}
+              onClick={() => open?.(record)}
+              disabled={!open}
+              aria-label={`${open ? "Edit" : "View"} flight record for ${tail(record.aircraft_id)}`}
             >
               <span>
                 <b>{tail(record.aircraft_id)}</b>
@@ -2362,13 +2412,13 @@ function Daily({
     </>
   );
 }
-function TimeOff({ items, open }: { items: any[]; open: () => void }) {
+function TimeOff({ items, open }: { items: any[]; open?: () => void }) {
   return (
     <>
       <PageHead
         title="Time off"
         desc="Requests and crew availability"
-        button="Request time off"
+        button={open ? "Request time off" : undefined}
         onAction={open}
       />
       <div className="split">
@@ -2407,6 +2457,178 @@ function TimeOff({ items, open }: { items: any[]; open: () => void }) {
         </Section>
       </div>
     </>
+  );
+}
+function shiftIsoDate(iso: string, days: number) {
+  const date = new Date(`${iso}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+function formatWeekDate(iso: string) {
+  return new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+function csvCell(value: string | number) {
+  const text = String(value ?? "");
+  return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+function WeeklyReport() {
+  const [report, setReport] = useState<any>(null);
+  const [loadingReport, setLoadingReport] = useState(true);
+  const [reportError, setReportError] = useState("");
+  const load = (start?: string) => {
+    setLoadingReport(true);
+    setReportError("");
+    api
+      .weeklyReport(start)
+      .then((data) => {
+        setReport(data);
+        setLoadingReport(false);
+      })
+      .catch((e: any) => {
+        setReportError(e.message);
+        setLoadingReport(false);
+      });
+  };
+  useEffect(() => {
+    load();
+  }, []);
+  const dates: string[] = [];
+  if (report) {
+    for (let date = report.start; date <= report.end; date = shiftIsoDate(date, 1))
+      dates.push(date);
+  }
+  const loadsOn = (pilot: any, date: string) =>
+    Number(pilot.days?.find((day: any) => day.date === date)?.loads || 0);
+  const exportCsv = () => {
+    if (!report) return;
+    const header = ["Pilot", "Days flown", "Total loads", ...dates];
+    const lines = report.pilots.map((pilot: any) =>
+      [csvCell(pilot.name), pilot.days_flown, pilot.total_loads, ...dates.map((date) => loadsOn(pilot, date))].join(","),
+    );
+    lines.push(
+      [
+        "Totals",
+        report.totals.days_flown,
+        report.totals.total_loads,
+        ...dates.map((date) =>
+          report.pilots.reduce((sum: number, pilot: any) => sum + loadsOn(pilot, date), 0),
+        ),
+      ].join(","),
+    );
+    const url = URL.createObjectURL(
+      new Blob([[header.join(","), ...lines].join("\n")], { type: "text/csv" }),
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `weekly-pilot-report-${report.start}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+  return (
+    <>
+      <PageHead
+        title="Weekly pilot report"
+        desc="Loads and days flown for one Monday-through-Sunday week"
+      />
+      <p className="weekly-note">
+        A load is the jump count on a submitted daily flight record. Days flown are dates with at least one load. The week uses America/New_York.
+      </p>
+      <div className="week-toolbar">
+        <button className="ghost" type="button" onClick={() => report && load(shiftIsoDate(report.start, -7))} disabled={!report}>
+          Previous
+        </button>
+        <b>{report ? `${formatWeekDate(report.start)} – ${formatWeekDate(report.end)}` : "Loading week"}</b>
+        <button className="ghost" type="button" onClick={() => report && load(shiftIsoDate(report.start, 7))} disabled={!report}>
+          Next
+        </button>
+        <label>
+          Week of
+          <input
+            type="date"
+            value={report?.start || ""}
+            onChange={(e) => e.target.value && load(e.target.value)}
+          />
+        </label>
+        <div className="week-actions">
+          <button className="ghost" type="button" onClick={() => window.print()} disabled={!report}>Print</button>
+          <button className="primary" type="button" onClick={exportCsv} disabled={!report}>Export CSV</button>
+        </div>
+      </div>
+      {reportError && <div className="form-error">{reportError}</div>}
+      {loadingReport && <div className="empty-mini"><ClipboardCheck /><b>Loading weekly report</b></div>}
+      {report && (
+        <table className="weekly-table">
+          <thead>
+            <tr>
+              <th>Pilot</th>
+              <th>Days flown</th>
+              <th>Total loads</th>
+              <th>Daily loads</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.pilots.map((pilot: any) => (
+              <tr key={pilot.pilot_id}>
+                <td>{pilot.name}</td>
+                <td>{pilot.days_flown}</td>
+                <td>{pilot.total_loads}</td>
+                <td>
+                  <div className="day-pills">
+                    {pilot.days.length
+                      ? pilot.days.map((day: any) => (
+                          <span key={day.date}>{formatWeekDate(day.date)} · {day.loads}</span>
+                        ))
+                      : <span>No loads</span>}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr>
+              <td>Totals</td>
+              <td>{report.totals.days_flown}</td>
+              <td>{report.totals.total_loads}</td>
+              <td>{dates.length ? `${dates.length} days in the week` : ""}</td>
+            </tr>
+          </tfoot>
+        </table>
+      )}
+    </>
+  );
+}
+function ChangePassword({
+  error,
+  submit,
+}: {
+  error: string;
+  submit: (password: string) => void;
+}) {
+  return (
+    <main className="login-page">
+      <section className="login-card">
+        <h1>Choose a new password</h1>
+        <p>This temporary password has to be changed before you continue.</p>
+        {error && <div className="form-error">{error}</div>}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const password = String(new FormData(e.currentTarget).get("password") || "");
+            submit(password);
+          }}
+        >
+          <Field label="NEW PASSWORD">
+            <input name="password" type="password" required minLength={10} autoComplete="new-password" />
+          </Field>
+          <button className="primary" type="submit">Save password</button>
+        </form>
+      </section>
+    </main>
   );
 }
 function Reports({ state }: { state: State }) {
@@ -2517,7 +2739,7 @@ function Reports({ state }: { state: State }) {
     </>
   );
 }
-function Documents({ items, remove }: { items: any[]; remove: (id: string) => void }) {
+function Documents({ items, remove }: { items: any[]; remove?: (id: string) => void }) {
   const loadSheets = items.filter((x) => x.folder === "Load Sheets");
   const [selectedDocument, setSelectedDocument] = useState<any>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -2585,7 +2807,7 @@ function Documents({ items, remove }: { items: any[]; remove: (id: string) => vo
             ) : null}
           </div>
           <div className="modal-actions">
-            {confirmingDelete ? (
+            {remove && confirmingDelete ? (
               <>
                 <span className="delete-confirm">Delete this document?</span>
                 <button
@@ -2601,9 +2823,9 @@ function Documents({ items, remove }: { items: any[]; remove: (id: string) => vo
                 </button>
                 <button type="button" className="ghost" onClick={() => setConfirmingDelete(false)}>Keep document</button>
               </>
-            ) : (
+            ) : remove ? (
               <button type="button" className="danger-link" onClick={() => setConfirmingDelete(true)}>Delete document</button>
-            )}
+            ) : null}
             <button type="button" className="primary" onClick={closeViewer}>Close</button>
           </div>
         </ModalShell>
@@ -2614,6 +2836,7 @@ function Documents({ items, remove }: { items: any[]; remove: (id: string) => vo
 const roleLabel = (role: string) =>
   ({
     administrator: "Administrator",
+    owner: "Owner",
     chief_pilot: "Chief Pilot",
     maintenance: "Maintenance",
     drop_zone_manager: "Drop Zone Manager",
@@ -2622,6 +2845,7 @@ const roleLabel = (role: string) =>
 const roleDescription = (role: string) =>
   ({
     administrator: "Full access, including accounts and permissions",
+    owner: "Read-only flight board and the weekly pilot report",
     chief_pilot: "Pilots, schedules, time-off approvals, and flight records",
     maintenance: "Aircraft, maintenance items, squawks, and documents",
     drop_zone_manager: "Aircraft and scheduling for operations",
@@ -2736,6 +2960,7 @@ function Admin({
         <div className="role-grid">
           {[
             "administrator",
+            "owner",
             "chief_pilot",
             "maintenance",
             "drop_zone_manager",
@@ -2802,6 +3027,7 @@ function AccountModal({
             >
               {[
                 "administrator",
+                "owner",
                 "chief_pilot",
                 "maintenance",
                 "drop_zone_manager",

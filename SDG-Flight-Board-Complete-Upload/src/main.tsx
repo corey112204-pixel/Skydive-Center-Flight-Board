@@ -13,6 +13,7 @@ import "./documents.css";
 import "./daily-records.css";
 import "./admin.css";
 import "./notifications.css";
+import "./weekly-report.css";
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <App />
