@@ -126,6 +126,33 @@ test("create account can turn off the first sign-in password change", async () =
   assert.equal(unchecked.data.role, "owner");
   assert.equal(unchecked.data.must_change_password, 0);
 });
+test("resetting a password requires a change unless the admin turns it off", async () => {
+  const made = await call("/users", "POST", {
+    name: "Reset User",
+    email: `reset-${Date.now()}@sdg.local`,
+    role: "pilot",
+    password: "Temporary123!",
+    must_change_password: 0,
+  });
+  assert.equal(made.status, 201);
+  assert.equal(made.data.must_change_password, 0);
+  const forced = await call(`/users/${made.data.id}`, "PUT", {
+    password: "Replacement123",
+  });
+  assert.equal(forced.status, 200);
+  assert.equal(forced.data.must_change_password, 1);
+  const unchanged = await call(`/users/${made.data.id}`, "PUT", {
+    name: "Reset User",
+  });
+  assert.equal(unchanged.status, 200);
+  assert.equal(unchanged.data.must_change_password, 1);
+  const optional = await call(`/users/${made.data.id}`, "PUT", {
+    password: "AnotherPass123",
+    must_change_password: 0,
+  });
+  assert.equal(optional.status, 200);
+  assert.equal(optional.data.must_change_password, 0);
+});
 test("authorization rejects pilot maintenance writes", async () => {
   const r = await call(
     "/maintenance",

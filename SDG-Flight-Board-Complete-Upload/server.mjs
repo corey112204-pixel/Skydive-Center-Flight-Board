@@ -805,7 +805,10 @@ export function handler(req, res) {
           if (String(d.password).length < 10)
             throw Error("Temporary password must be at least 10 characters");
           passwordHash = hashPassword(d.password);
-          mustChange = 1;
+          mustChange =
+            d.must_change_password === 0 || d.must_change_password === false
+              ? 0
+              : 1;
           db.prepare("delete from sessions where user_id=?").run(old.id);
         }
         db.prepare(

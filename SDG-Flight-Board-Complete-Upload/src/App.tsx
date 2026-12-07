@@ -327,6 +327,12 @@ export function App() {
     return (
       <ChangePassword
         error={error}
+        signOut={async () => {
+          await api.logout();
+          setAuthenticated(false);
+          setState({});
+          setError("");
+        }}
         submit={async (password) => {
           setError("");
           try {
@@ -2605,9 +2611,11 @@ function WeeklyReport() {
 function ChangePassword({
   error,
   submit,
+  signOut,
 }: {
   error: string;
   submit: (password: string) => void;
+  signOut: () => void;
 }) {
   return (
     <main className="login-page">
@@ -2625,7 +2633,10 @@ function ChangePassword({
           <Field label="NEW PASSWORD">
             <input name="password" type="password" required minLength={10} autoComplete="new-password" />
           </Field>
-          <button className="primary" type="submit">Save password</button>
+          <div className="modal-actions">
+            <button className="ghost" type="button" onClick={signOut}>Sign out</button>
+            <button className="primary" type="submit">Save password</button>
+          </div>
         </form>
       </section>
     </main>
@@ -2999,14 +3010,18 @@ function AccountModal({
         onSubmit={(e) => {
           e.preventDefault();
           const f: any = Object.fromEntries(new FormData(e.currentTarget));
+          const password = f.password || undefined;
+          const requireChange = f.must_change_password ? 1 : 0;
+          delete f.must_change_password;
+          delete f.password;
           submit({
             ...f,
             role,
             active: f.active ? 1 : 0,
-            password: f.password || undefined,
-            ...(value
-              ? {}
-              : { must_change_password: f.must_change_password ? 1 : 0 }),
+            password,
+            ...(!value || password
+              ? { must_change_password: requireChange }
+              : {}),
           });
         }}
       >
@@ -3069,19 +3084,21 @@ function AccountModal({
               }
             />
           </Field>
-          {!value && (
-            <label className="account-active wide">
-              <input
-                name="must_change_password"
-                type="checkbox"
-                defaultChecked
-              />
-              <span>
-                <b>Require password change at first sign-in</b>
-                <small>Leave this on for a temporary password.</small>
-              </span>
-            </label>
-          )}
+          <label className="account-active wide">
+            <input
+              name="must_change_password"
+              type="checkbox"
+              defaultChecked
+            />
+            <span>
+              <b>Require password change at first sign-in</b>
+              <small>
+                {value
+                  ? "Applies only when a new password is entered."
+                  : "Leave this on for a temporary password."}
+              </small>
+            </span>
+          </label>
           <label className="account-active wide">
             <input
               name="active"
